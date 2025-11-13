@@ -1,0 +1,468 @@
+/*
+  ArdTender - Control de bombas con configuración de vaso + posicionamiento motor + MIX
+  -------------------------------------------------------------------------------------
+  - Pide capacidad y porcentaje en una sola línea: c.p   (ej: 500.70)  // también acepta coma c,p
+  - Calcula tiempos con 30 ml/seg
+  - Comandos:
+        n:t     -> prueba manual de la bomba n por t segundos (ej: 2:5)
+        n       -> prepara usando la config del vaso (ej: 3)
+        S       -> apaga todas inmediatamente
+        2-40;4-60  -> mezcla: 40% con bomba 2 y 60% con bomba 4 (suma DEBE ser 100)
+  - Bluetooth (HC-05) en 2=RX, 3=TX + USB Serial
+  - Motor deslizante (A4988): DIR=4, STEP=5
+      * Posiciones 1..4
+      * 1 salto ~ 1.66 s ; 3 saltos ~ 5.0 s
+      * Siempre vuelve a la posición 1 al terminar
+*/
+
+#include <SoftwareSerial.h>
+
+// -------------------------- Pines relés / bombas
+const int bomba1 = 13;
+const int bomba2 = 12;
+const int bomba3 = 11;
+const int bomba4 = 10;
+
+// -------------------------- Relés activos con LOW?
+const bool relayActiveLOW = true;
+
+// -------------------------- Bluetooth
+SoftwareSerial BT(2, 3); // RX=2, TX=3
+
+// -------------------------- Motor paso a paso (A4988)
+const int DIR_PIN  = 4;
+const int STEP_PIN = 5;
+
+// Velocidad pasos (tu valor estable)
+const unsigned int STEP_DELAY_US = 2500;
+
+// Mapeo temporal por salto de posición (1→2 = ~1.66s)
+const unsigned long POS_TRAVEL_MS = 1667UL; // 5000/3
+
+// Tiempo de “asentamiento” de la base antes y después de bombear
+const unsigned long SETTLE_MS = 1500UL;
+
+// Estado actual de la base (arranca en 1)
+int currentPos = 1; // 1..4
+
+// -------------------------- Configuración de vaso
+int capacidadVaso = 0;      // ml
+int porcentajeLlenado = 0;  // %
+bool vasoConfigurado = false;
+
+// Si querés limitar a 90%, cambiá a 90.
+const int MAX_PCT = 100;
+
+// Tiempo por defecto para pruebas (n:t)
+const unsigned long defaultMillis = 3000;
+
+// Handshake simple con la app
+const char* TOK_RDY_CP = "[RDY_CP]";
+
+// -----------------------------------------------------------------------------
+// Lectura líneas (CR/LF/CRLF) + filtro ASCII imprimible
+// -----------------------------------------------------------------------------
+String _btBuf, _usbBuf;
+// Cola para comandos recibidos mientras esperamos c.p
+String _queuedAfterCp;
+
+inline bool _printable(char c) { return c >= 32 && c <= 126; }
+
+bool takeLineAny(Stream &s, String &buffer, String &outLine) {
+  while (s.available()) {
+    char c = (char)s.read();
+    if (c == '\n' || c == '\r') {
+      if (buffer.length() == 0) continue; // ignorar vacías consecutivas
+      outLine = buffer;
+      buffer = "";
+      outLine.trim();
+      return outLine.length() > 0;
+    }
+    if (_printable(c)) buffer += c;
+  }
+  return false;
+}
+
+void flushAllInputs(unsigned long ms = 120) {
+  unsigned long t0 = millis();
+  while (millis() - t0 < ms) {
+    while (Serial.available()) Serial.read();
+    while (BT.available())     BT.read();
+    delay(1);
+  }
+  _btBuf = "";
+  _usbBuf = "";
+}
+
+// -----------------------------------------------------------------------------
+// Motor
+// -----------------------------------------------------------------------------
+void motorInit() {
+  pinMode(DIR_PIN, OUTPUT);
+  pinMode(STEP_PIN, OUTPUT);
+  digitalWrite(DIR_PIN, LOW);
+  digitalWrite(STEP_PIN, LOW);
+}
+
+void runMotorFor(unsigned long ms, bool forward) {
+  digitalWrite(DIR_PIN, forward ? HIGH : LOW);
+  unsigned long start = millis();
+  while (millis() - start < ms) {
+    digitalWrite(STEP_PIN, HIGH);
+    delayMicroseconds(STEP_DELAY_US);
+    digitalWrite(STEP_PIN, LOW);
+    delayMicroseconds(STEP_DELAY_US);
+  }
+}
+
+void moverAPosicion(int targetPos) {
+  if (targetPos < 1) targetPos = 1;
+  if (targetPos > 4) targetPos = 4;
+
+  int delta = targetPos - currentPos;
+  if (delta == 0) return;
+
+  bool forward = (delta > 0);
+  unsigned long pasos_ms = (unsigned long)(abs(delta)) * POS_TRAVEL_MS;
+
+  Serial.print("Mover base: "); Serial.print(currentPos);
+  Serial.print(" -> "); Serial.print(targetPos);
+  Serial.print(" ("); Serial.print(pasos_ms / 1000.0); Serial.println(" s)");
+
+  runMotorFor(pasos_ms, forward);
+  currentPos = targetPos;
+  delay(100);
+}
+
+void volverAHome() { if (currentPos != 1) moverAPosicion(1); }
+
+// -----------------------------------------------------------------------------
+// Bombas
+// -----------------------------------------------------------------------------
+void apagarTodas() {
+  if (relayActiveLOW) {
+    digitalWrite(bomba1, HIGH); digitalWrite(bomba2, HIGH);
+    digitalWrite(bomba3, HIGH); digitalWrite(bomba4, HIGH);
+  } else {
+    digitalWrite(bomba1, LOW);  digitalWrite(bomba2, LOW);
+    digitalWrite(bomba3, LOW);  digitalWrite(bomba4, LOW);
+  }
+  Serial.println("OK: todas apagadas.");
+  BT.println("OK: todas apagadas.");
+}
+
+void activarBomba(int pin, unsigned long tiempo) {
+  if (relayActiveLOW) digitalWrite(pin, LOW);
+  else digitalWrite(pin, HIGH);
+  delay(tiempo);
+  if (relayActiveLOW) digitalWrite(pin, HIGH);
+  else digitalWrite(pin, LOW);
+  delay(300);
+}
+
+int pinDeBomba(int n) {
+  switch (n) {
+    case 1: return bomba1;
+    case 2: return bomba2;
+    case 3: return bomba3;
+    case 4: return bomba4;
+    default: return -1;
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Parse c.p (capacidad.porcentaje)
+// -----------------------------------------------------------------------------
+bool parsearCapacidadPorcentaje(const String &line, int &cap, int &pct) {
+  String s = line;
+  s.trim();
+  s.replace(',', '.');                         // permitir coma
+  while (s.indexOf(' ') != -1) s.remove(s.indexOf(' '), 1);  // quitar espacios
+
+  int punto = s.indexOf('.');
+  if (punto == -1) return false;
+
+  String parteCap = s.substring(0, punto);
+  String partePct = s.substring(punto + 1);
+
+  if (parteCap.length() == 0 || partePct.length() == 0) return false;
+  for (unsigned i = 0; i < parteCap.length(); i++) if (!isDigit(parteCap[i])) return false;
+  for (unsigned i = 0; i < partePct.length(); i++) if (!isDigit(partePct[i])) return false;
+
+  long c = parteCap.toInt();
+  long p = partePct.toInt();
+  if (c <= 0) return false;
+  if (p < 0) p = 0;
+  if (p > MAX_PCT) p = MAX_PCT;
+
+  cap = (int)c;
+  pct = (int)p;
+  return true;
+}
+
+// -----------------------------------------------------------------------------
+// Pedir vaso nuevamente
+// -----------------------------------------------------------------------------
+void pedirVasoDespuesDeTrago() {
+  Serial.println("=== Cargar vaso (c.p) ===");
+  BT.println("=== Cargar vaso nuevamente (c.p) ===");
+  BT.println("Formato: capacidad.porcentaje (ej: 500.70)");
+  capacidadVaso = 0;
+  porcentajeLlenado = 0;
+  vasoConfigurado = false;
+  configurarVaso();
+}
+
+// -----------------------------------------------------------------------------
+// Setup / Loop
+// -----------------------------------------------------------------------------
+void setup() {
+  Serial.begin(9600);
+  BT.begin(9600);
+  Serial.setTimeout(80);
+  BT.setTimeout(80);
+
+  Serial.println(F("=== ArdTender - Control de bombas + motor + MIX ==="));
+
+  pinMode(bomba1, OUTPUT);
+  pinMode(bomba2, OUTPUT);
+  pinMode(bomba3, OUTPUT);
+  pinMode(bomba4, OUTPUT);
+  motorInit();
+  apagarTodas();
+
+  Serial.println("Configurando vaso...");
+  BT.println("Configurando vaso...");
+}
+
+void loop() {
+  if (!vasoConfigurado) {
+    configurarVaso();
+  } else {
+    String line;
+    while (takeLineAny(BT, _btBuf, line))  procesarComando(line);
+    while (takeLineAny(Serial, _usbBuf, line)) procesarComando(line);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Configurar vaso (formato c.p)
+// -----------------------------------------------------------------------------
+void configurarVaso() {
+  flushAllInputs();
+
+  BT.println("Ingrese configuración del vaso en una línea:");
+  BT.println("Formato: capacidad.porcentaje (ej: 500.70)");
+  Serial.println("Ingrese configuración del vaso en una línea:");
+  Serial.println("Formato: capacidad.porcentaje (ej: 500.70)");
+
+  String linea;
+  while (true) {
+    if (takeLineAny(BT, _btBuf, linea) || takeLineAny(Serial, _usbBuf, linea)) {
+      int cap = 0, pct = 0;
+
+      if (parsearCapacidadPorcentaje(linea, cap, pct)) {
+        capacidadVaso = cap;
+        porcentajeLlenado = pct;
+        vasoConfigurado = true;
+
+        Serial.print("Vaso: "); Serial.print(capacidadVaso);
+        Serial.print(" ml @ "); Serial.print(porcentajeLlenado); Serial.println("%");
+
+        BT.print("Capacidad: "); BT.print(capacidadVaso);
+        BT.print(" ml | Porcentaje: "); BT.print(porcentajeLlenado); BT.println("%");
+
+        // Handshake para Flutter
+        BT.println(TOK_RDY_CP);
+        break;
+      }
+
+      // Encolar comandos válidos (MIX/S/n/n:t) mientras esperamos c.p
+      String s = linea; s.trim();
+      bool pareceMix = (s.indexOf('-') != -1);
+      bool esStop = s.equalsIgnoreCase("S");
+      bool esNT = (s.indexOf(':') != -1);
+      bool esN = (s == "1" || s == "2" || s == "3" || s == "4");
+
+      if (pareceMix || esStop || esNT || esN) {
+        if (_queuedAfterCp.length() > 0) _queuedAfterCp += '\n';
+        _queuedAfterCp += s;
+        continue;
+      }
+
+      BT.println("Entrada inválida. Usa c.p (ej: 500.70).");
+      Serial.println("Entrada inválida.");
+    }
+  }
+
+  BT.println("Listo para preparar tragos!");
+  BT.println("Ingrese bomba (1-4), n:t, MIX (2-40;4-60) o S.");
+
+  // Procesar lo encolado durante el c.p
+  if (_queuedAfterCp.length() > 0) {
+    int start = 0;
+    while (true) {
+      int nl = _queuedAfterCp.indexOf('\n', start);
+      String tok = (nl == -1) ? _queuedAfterCp.substring(start) : _queuedAfterCp.substring(start, nl);
+      tok.trim();
+      if (tok.length() > 0) procesarComando(tok);
+      if (nl == -1) break;
+      start = nl + 1;
+    }
+    _queuedAfterCp = "";
+  }
+
+  // Por si quedó algo más pegado en buffers
+  String pegado;
+  for (uint8_t i = 0; i < 6; ++i) {
+    if (takeLineAny(BT, _btBuf, pegado) || takeLineAny(Serial, _usbBuf, pegado)) {
+      procesarComando(pegado);
+    } else break;
+    delay(1);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Procesar comandos
+// -----------------------------------------------------------------------------
+bool esComandoMix(const String& s) { return s.indexOf('-') != -1; }
+
+bool contieneSoloCaracteresMix(const String &s) {
+  for (unsigned i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (!((c >= '0' && c <= '9') || c=='-' || c==';' || c==',' || c==' ')) return false;
+  }
+  return true;
+}
+
+void procesarMix(const String& s) {
+  String line = s; line.trim();
+  if (!contieneSoloCaracteresMix(line)) {
+    BT.println("Error MIX: caracteres inválidos. Usa '2-40;3-60'.");
+    return;
+  }
+
+  line.replace(',', ';');
+  line.trim();
+
+  const char sep = ';';
+  int start = 0, sumPct = 0;
+  const int MAX_PARTES = 8;
+  int pumps[MAX_PARTES], pcts[MAX_PARTES], count = 0;
+
+  while (start <= line.length()) {
+    int end = line.indexOf(sep, start);
+    if (end == -1) end = line.length();
+    String token = line.substring(start, end); token.trim();
+    if (token.length() > 0) {
+      int dash = token.indexOf('-');
+      if (dash == -1) { BT.println("Error MIX: use bomba-porcentaje."); return; }
+      int pump = token.substring(0, dash).toInt();
+      int pct  = token.substring(dash + 1).toInt();
+      if (pump < 1 || pump > 4) { BT.println("Error MIX: bomba 1-4."); return; }
+      if (pct <= 0) { BT.println("Error MIX: porcentaje > 0."); return; }
+      if (count >= MAX_PARTES) { BT.println("Error MIX: demasiadas partes."); return; }
+      pumps[count] = pump; pcts[count] = pct; sumPct += pct; count++;
+    }
+    start = end + 1;
+  }
+
+  if (count == 0) { BT.println("Error MIX: sin pares válidos."); return; }
+  if (sumPct != 100) { BT.print("Error MIX: suma "); BT.print(sumPct); BT.println("% (debe 100)."); return; }
+
+  float volumenTotal = capacidadVaso * (porcentajeLlenado / 100.0);
+  BT.print("MIX total: "); BT.print(volumenTotal); BT.println(" ml");
+
+  for (int i = 0; i < count; i++) {
+    int pump = pumps[i];
+    int pct  = pcts[i];
+    int pin  = pinDeBomba(pump);
+    float volParcial = volumenTotal * (pct / 100.0);
+    unsigned long tParcial = (unsigned long)((volParcial / 30.0) * 1000.0);
+
+    moverAPosicion(pump);
+    delay(SETTLE_MS);
+
+    BT.print("Bomba "); BT.print(pump); BT.print(": ");
+    BT.print(pct); BT.print("% ("); BT.print(volParcial);
+    BT.print(" ml, "); BT.print(tParcial / 1000.0); BT.println(" s)");
+
+    activarBomba(pin, tParcial);
+    delay(SETTLE_MS);
+  }
+
+  volverAHome();
+  apagarTodas();
+  pedirVasoDespuesDeTrago();
+  BT.println("¿Próximo comando? (n, n:t, MIX o S)");
+}
+
+void procesarComando(const String &cmdRaw) {
+  String cmd = cmdRaw; cmd.trim();
+
+  // Permitir c.p (o c,p) en cualquier momento para reconfigurar vaso (y avisar a la app)
+  int capTmp = 0, pctTmp = 0;
+  if (parsearCapacidadPorcentaje(cmd, capTmp, pctTmp)) {
+    capacidadVaso = capTmp; porcentajeLlenado = pctTmp; vasoConfigurado = true;
+
+    BT.print("Config actualizada: ");
+    BT.print(capacidadVaso); BT.print(" ml / ");
+    BT.print(porcentajeLlenado); BT.println("%");
+
+    BT.println(TOK_RDY_CP); // handshake para Flutter
+    BT.println("¿Qué bomba querés usar ahora? (n, n:t, MIX o S)");
+    return;
+  }
+
+  if (cmd.equalsIgnoreCase("S")) { apagarTodas(); BT.println("Todas apagadas."); return; }
+
+  if (esComandoMix(cmd)) { procesarMix(cmd); return; }
+
+  // n:t o n
+  int idx = cmd.indexOf(':');
+  String left = cmd, right = "";
+  unsigned long tiempo = defaultMillis;
+
+  if (idx != -1) {
+    left = cmd.substring(0, idx);
+    right = cmd.substring(idx + 1); right.trim();
+    int secs = right.toInt();
+    if (secs > 0) tiempo = (unsigned long)secs * 1000UL;
+  }
+
+  left.trim(); if (left.length() == 0) return;
+
+  if (left == "1" || left == "2" || left == "3" || left == "4") {
+    int pumpPin = 0, targetPos = left.toInt(); // 1..4
+    if (left == "1") pumpPin = bomba1;
+    if (left == "2") pumpPin = bomba2;
+    if (left == "3") pumpPin = bomba3;
+    if (left == "4") pumpPin = bomba4;
+
+    moverAPosicion(targetPos);
+    delay(SETTLE_MS);
+
+    if (idx != -1) {
+      // Prueba manual n:t
+      activarBomba(pumpPin, tiempo);
+      delay(SETTLE_MS);
+      volverAHome(); apagarTodas();
+      BT.println("¿Qué bomba querés usar ahora? (n, n:t, MIX o S)");
+    } else {
+      // Automático con c.p
+      float volumenObjetivo = capacidadVaso * (porcentajeLlenado / 100.0);
+      unsigned long tCalc = (unsigned long)((volumenObjetivo / 30.0) * 1000.0);
+      BT.print("Bomba "); BT.print(left); BT.print(" -> ");
+      BT.print(volumenObjetivo); BT.print(" ml (");
+      BT.print(tCalc / 1000.0); BT.println(" s)");
+
+      activarBomba(pumpPin, tCalc);
+      delay(SETTLE_MS);
+      volverAHome(); apagarTodas();
+      pedirVasoDespuesDeTrago();
+      BT.println("¿Próximo comando? (n, n:t, MIX o S)");
+    }
+  } else {
+    BT.print("Comando desconocido: "); BT.println(cmd);
+  }
+}
